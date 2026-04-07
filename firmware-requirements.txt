@@ -1,0 +1,246 @@
+================================================================================
+  OTA Manager — ESP32 Firmware Requirements
+  (derived from src/App.jsx)
+================================================================================
+
+--------------------------------------------------------------------------------
+1. HARDWARE
+--------------------------------------------------------------------------------
+
+  - Board       : ESP32 (any variant with WiFi — ESP32, ESP32-S2, ESP32-S3, C3)
+  - Flash size  : 4 MB minimum
+                  A dual-OTA partition scheme must be used so the bootloader
+                  can swap app partitions after a successful update.
+                  Recommended partition table: default_ota  (4 MB)
+                    ota_0  1.5 MB
+                    ota_1  1.5 MB
+                    spiffs 512 KB  (optional, for hosted web UI)
+  - Sensor      : IR sensor compatible with /api/status fields
+                  (raw_obj, raw_amb, comp_obj, presence flag, motion flag)
+                  Example: MLX90614 (I2C), AMG8833, or custom thermopile circuit
+  - Network     : Must be connected to the same local network as the OTA
+                  manager browser session (plain HTTP, no HTTPS needed)
+
+--------------------------------------------------------------------------------
+2. NETWORK / HTTP SERVER
+--------------------------------------------------------------------------------
+
+  - Protocol    : HTTP/1.1  (NOT HTTPS — the app uses plain http://<ip>/...)
+  - Port        : 80  (default; configurable in OTA manager UI)
+  - WiFi mode   : Station (STA) — connect to local router
+  - IP address  : Static or DHCP; must be reachable from the machine running
+                  the OTA manager web app
+
+  ⚠ Host header tolerance (IMPORTANT)
+    The OTA manager proxies requests through a local Vite dev server.
+    Proxied requests arrive with a plain Host header (e.g. "10.10.101.26"),
+    NOT "10.10.101.26:80". The firmware HTTP server must:
+      - Accept requests regardless of whether the port is in the Host header
+      - NOT reject or return 400 for Host values it does not recognise
+    WebServer.h (ESP32 Arduino) handles this correctly by default.
+    ESPAsyncWebServer also handles this correctly by default.
+
+  ⚠ Connection handling
+    - Support HTTP keep-alive AND Connection: close
+    - Do NOT close the connection before sending the full response
+    - During OTA upload the connection must stay open for the full file
+      transfer (up to ~1.5 MB, which takes 10–30 s on a typical WiFi link)
+
+  ⚠ Upload / request body
+    - The proxy forwards requests with Content-Length set by the browser
+    - The firmware must NOT require chunked Transfer-Encoding
+    - The firmware must accept Content-Length-delimited multipart bodies
+    - Do NOT set a server-side receive timeout shorter than 60 s
+
+--------------------------------------------------------------------------------
+3. AUTHENTICATION
+--------------------------------------------------------------------------------
+
+  Every endpoint MUST enforce HTTP Basic Authentication.
+
+  Username : admin       (configurable in OTA manager Settings panel)
+  Password : esp32ota   (configurable in OTA manager Settings panel)
+
+  The app sends the header on every request:
+    Authorization: Basic YWRtaW46ZXNwMzJvdGE=
+    (base64 of "admin:esp32ota")
+
+  Return HTTP 401 for missing or wrong credentials.
+
+  ⚠ The Authorization header is forwarded by the proxy unchanged.
+    The firmware must accept it in this form exactly.
+
+--------------------------------------------------------------------------------
+4. CORS HEADERS
+--------------------------------------------------------------------------------
+
+  When the OTA manager is used in development (via Vite dev server), requests
+  are proxied server-to-server and CORS does not apply.
+
+  When the OTA manager is deployed / built and served from a different origin
+  (e.g. file://, another server, or the ESP32 itself serving a different port),
+  the browser will block cross-origin requests unless the firmware sends:
+
+    Access-Control-Allow-Origin: *
+    Access-Control-Allow-Methods: GET, POST, OPTIONS
+    Access-Control-Allow-Headers: Authorization, Content-Type
+
+  RECOMMENDATION: Always include these headers on every response so the
+  firmware works in both proxied (dev) and direct (production) scenarios.
+
+  Additionally, register an OPTIONS preflight handler for every endpoint:
+
+    server.on("/api/version", HTTP_OPTIONS, handleOptions);
+    server.on("/api/update",  HTTP_OPTIONS, handleOptions);
+    server.on("/api/status",  HTTP_OPTIONS, handleOptions);
+
+    void handleOptions() {
+      server.sendHeader("Access-Control-Allow-Origin",  "*");
+      server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      server.sendHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+      server.send(204);
+    }
+
+--------------------------------------------------------------------------------
+5. REQUIRED API ENDPOINTS
+--------------------------------------------------------------------------------
+
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ GET /api/version                                                        │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ Purpose  : Returns the firmware version string currently running.       │
+  │            Polled every N seconds (default 15 s, configurable in UI).  │
+  │                                                                         │
+  │ Response : HTTP 200                                                     │
+  │            Content-Type: application/json                               │
+  │            Body:  { "version": "1.0.0" }                               │
+  │                                                                         │
+  │ Notes    : - Version uses semver (e.g. "1.2.3"). The app normalises     │
+  │              "1.0" == "1.0.0" and "v1.0.0" == "1.0.0".                │
+  │            - Match  → device shown as  online                          │
+  │            - Differ → device shown as  outdated (update available)      │
+  │            - Error  → device shown as  offline                         │
+  │            - MUST return within the poll timeout (10 s). If the        │
+  │              response takes longer the ping will time out and the       │
+  │              device will appear offline.                                │
+  │            - ⚠ The version string MUST be updated in the firmware      │
+  │              source and rebuilt before flashing. Flashing a .bin that   │
+  │              still reports the old version will always show "outdated". │
+  └─────────────────────────────────────────────────────────────────────────┘
+
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ POST /api/update                                                        │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ Purpose  : Receives the new firmware binary and flashes it.            │
+  │                                                                         │
+  │ Request  : Content-Type: multipart/form-data                            │
+  │            Form field name : update                                     │
+  │            Form field value: the .bin file binary content               │
+  │                                                                         │
+  │ Response on success : HTTP 200, any body (e.g. "OK")                   │
+  │ Response on failure : HTTP 4xx/5xx, human-readable error in body        │
+  │                       (shown in OTA manager log as "Flash failed: …")  │
+  │                                                                         │
+  │ Behavior after HTTP 200:                                                │
+  │   - Apply OTA partition swap                                            │
+  │   - Reboot (app waits configurable seconds, default 8 s, then polls)   │
+  │                                                                         │
+  │ ⚠ Critical requirements:                                               │
+  │   - MUST send HTTP 200 response BEFORE rebooting, not after.           │
+  │     If the device reboots before sending the response, the app         │
+  │     receives a network error and reports failure even on success.       │
+  │   - MUST accept uploads up to 1.5 MB without timing out                │
+  │   - MUST NOT require Transfer-Encoding: chunked                        │
+  │   - MUST handle Content-Length-delimited multipart bodies              │
+  │   - OPTIONS /api/update must return 204 (CORS preflight)               │
+  │                                                                         │
+  │ Correct reboot sequence in Arduino:                                     │
+  │   if (Update.end(true)) {                                               │
+  │     server.send(200, "text/plain", "OK");   // respond FIRST           │
+  │     delay(500);                             // let response flush       │
+  │     ESP.restart();                          // THEN reboot             │
+  │   }                                                                     │
+  └─────────────────────────────────────────────────────────────────────────┘
+
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ GET /api/status                                                         │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ Purpose  : Returns live sensor readings ("Read sensor" button).        │
+  │                                                                         │
+  │ Response : HTTP 200, Content-Type: application/json                     │
+  │            Body:                                                        │
+  │              {                                                          │
+  │                "sensor": {                                              │
+  │                  "raw_obj":   <number>,   // raw object temperature     │
+  │                  "raw_amb":   <number>,   // raw ambient temperature    │
+  │                  "comp_obj":  <number>,   // compensated object temp    │
+  │                  "flags": {                                             │
+  │                    "presence": <bool>,    // true if presence detected  │
+  │                    "motion":   <bool>     // true if motion detected    │
+  │                  }                                                      │
+  │                }                                                        │
+  │              }                                                          │
+  │                                                                         │
+  │ Notes    : All fields must be present. Missing fields show as           │
+  │            "undefined" in the log.                                      │
+  └─────────────────────────────────────────────────────────────────────────┘
+
+--------------------------------------------------------------------------------
+6. ARDUINO / ESP-IDF LIBRARIES  (Arduino framework)
+--------------------------------------------------------------------------------
+
+  Required:
+    WiFi.h              — WiFi station connection
+    WebServer.h         — HTTP server on port 80
+                          (or ESPAsyncWebServer for async / concurrent handling)
+    Update.h            — OTA binary flashing (built into esp32 Arduino core)
+
+  Sensor (choose one matching your hardware):
+    <Wire.h> + Adafruit_MLX90614  — for MLX90614 IR thermometer (I2C)
+    <Wire.h> + Adafruit_AMG88xx   — for AMG8833 thermal array (I2C)
+    Custom ADC/I2C driver          — if using a proprietary sensor
+
+  Optional but recommended:
+    ArduinoJson.h       — for building JSON responses safely
+    Preferences.h       — for storing config (credentials, version) in NVS
+
+  ⚠ If using WebServer.h (synchronous):
+    - The upload handler blocks the main loop during the entire transfer
+    - Sensor polling, WiFi keepalive, and other tasks are paused during flash
+    - This is expected and acceptable
+
+  ⚠ If using ESPAsyncWebServer:
+    - Upload is handled asynchronously — sensor and WiFi continue running
+    - Preferred for devices that must stay responsive during OTA
+
+--------------------------------------------------------------------------------
+7. PARTITION SCHEME  (platformio.ini or Arduino IDE)
+--------------------------------------------------------------------------------
+
+  board_build.partitions = default_ota.csv    ; 4 MB board
+
+  Or in Arduino IDE: Tools → Partition Scheme → "Default 4MB with spiffs (OTA)"
+
+  Without a dual OTA partition scheme the Update library will have nowhere to
+  write the new firmware and will fail at runtime.
+
+--------------------------------------------------------------------------------
+8. QUICK IMPLEMENTATION CHECKLIST
+--------------------------------------------------------------------------------
+
+  [ ] WiFi STA connected and IP obtained before starting WebServer
+  [ ] WebServer listening on port 80
+  [ ] Basic Auth checked on every handler before processing request
+  [ ] CORS headers on every response (optional if always using dev proxy,
+      but strongly recommended for production compatibility)
+  [ ] OPTIONS handler registered for /api/version, /api/update, /api/status
+  [ ] GET  /api/version  → {"version":"x.x.x"}
+  [ ] POST /api/update   → receives "update" field, sends HTTP 200 FIRST,
+                           waits 500 ms, then reboots
+  [ ] GET  /api/status   → {"sensor":{raw_obj,raw_amb,comp_obj,flags:{...}}}
+  [ ] Partition table uses dual OTA slots (ota_0 + ota_1)
+  [ ] Version string updated in source before building the new .bin
+  [ ] Server-side receive timeout ≥ 60 s (do not time out large uploads)
+  [ ] Host header accepted regardless of whether port is included
+
+================================================================================
